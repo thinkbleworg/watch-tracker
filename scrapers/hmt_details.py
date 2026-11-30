@@ -7,12 +7,14 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
 from scrapers.http_policy import request as paced_request
+
+from scrapers.smartbiz_item import item_detail, item_url
 
 logger = logging.getLogger(__name__)
 
@@ -112,42 +114,6 @@ def parse_hmt_store_specs(payload):
     return {k:v for k,v in _collect(pairs).items() if k != 'stock_count'}
 
 
-def store_detail_quantity(payload):
-    """Only sum complete, explicit quantities for active variants.
-
-    A missing, fractional, or contradictory quantity cannot establish a total.
-    No assumption about purchase caps or availability from the number 12 alone.
-    """
-    variants = payload.get('variantsInfo') if isinstance(payload, dict) else None
-    if not isinstance(variants, list) or not variants:
-        return None
-    total = 0
-    seen = 0
-    for variant in variants:
-        attrs = variant.get('attributes') if isinstance(variant, dict) else None
-        if not isinstance(attrs, dict):
-            return None
-        if attrs.get('deactivated') is True:
-            continue
-        seen += 1
-        quantity = _value('stock_count', attrs.get('quantity'))
-        buying = attrs.get('buyingOptions') or {}
-        if not isinstance(buying, dict):
-            return None
-        purchase = buying.get('singlePurchase') or {}
-        if not isinstance(purchase, dict):
-            return None
-        available = purchase.get('availability') or {}
-        if not isinstance(available, dict):
-            return None
-        if quantity is None or (quantity == 0 and available.get('inStock') is True):
-            return None
-        if quantity > 0 and (attrs.get('oos') is True or available.get('inStock') is False):
-            return None
-        total += quantity
-    return total if seen else None
-
-
 def detail_url(watch, shop_id):
     if watch.source == 'hmt.in':
         url = urlsplit(watch.product_url)
@@ -155,8 +121,8 @@ def detail_url(watch, shop_id):
                 or not re.fullmatch(r'/(?:product[-_][a-zA-Z0-9_-]+|product_overview|product_details)', url.path)):
             raise ValueError('Not an allowed HMT product URL')
         return watch.product_url
-    if watch.source == 'hmt.store' and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', watch.id):
-        return f'https://api.smartbiz.in/stores/{int(shop_id)}/v2/catalog/{quote(watch.id, safe="")}'
+    if watch.source == 'hmt.store':
+        return item_url(shop_id, watch.sku or watch.id)
     raise ValueError('Not an allowed HMT product identity')
 
 
@@ -182,15 +148,13 @@ class HMTAlertDetails:
                 raise ValueError(f'Unexpected detail status {response.status_code}')
             if watch.source == 'hmt.store':
                 payload = response.json()
-                specs = parse_hmt_store_specs(payload)
-                quantity = store_detail_quantity(payload)
+                sku = watch.sku or watch.id
+                _, quantity, scoped, availability = item_detail(payload, sku)
+                specs = parse_hmt_store_specs(scoped)
                 if quantity is not None:
                     specs['stock_count'] = quantity
                 if diagnostic:
-                    variants = payload.get('variantsInfo') or []
-                    specs['_stock_fields'] = [{'quantity': a.get('quantity'), 'oos': a.get('oos'), 'deactivated': a.get('deactivated'),
-                         'availability': ((a.get('buyingOptions') or {}).get('singlePurchase') or {}).get('availability')}
-                        for v in variants if isinstance(v,dict) and isinstance(a := v.get('attributes'),dict)]
+                    specs['_stock_fields'] = {'sku': sku, 'availability': availability}
                 return specs
             specs = parse_hmt_html(response.text)
             if diagnostic:

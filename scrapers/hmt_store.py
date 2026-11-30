@@ -8,7 +8,8 @@ from typing import Any
 
 from models import Watch
 from scrapers.base import BaseScraper
-from scrapers.hmt_details import parse_hmt_store_specs, store_detail_quantity
+from scrapers.hmt_details import parse_hmt_store_specs
+from scrapers.smartbiz_item import item_detail, item_url
 
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ class HMTStoreScraper(BaseScraper):
         availability.
 
     Product detail endpoint:
-        GET https://api.smartbiz.in/stores/{shop_id}/v2/catalog/{product_id}
+        GET https://api.smartbiz.in/stores/{shop_id}/v1/catalog/items/{sku}
 
     Important:
         We deliberately do NOT request the detail endpoint for every
@@ -41,10 +42,6 @@ class HMTStoreScraper(BaseScraper):
     API_URL = (
         "https://smartpos.amazon.in/"
         "api-unauthenticated/resources/external/catalog/products"
-    )
-
-    DETAIL_API_URL = (
-        "https://api.smartbiz.in/stores/{shop_id}/v2/catalog/{product_id}"
     )
 
     def __init__(
@@ -296,7 +293,7 @@ class HMTStoreScraper(BaseScraper):
         )
 
         product_url = self._build_product_url(
-            product_id=product_id,
+            product_id=sku or product_id,
         )
 
         return Watch.create(
@@ -430,18 +427,10 @@ class HMTStoreScraper(BaseScraper):
             return in_stock, stock_count
 
         try:
-            detail = self._fetch_product_detail(
-                product_id
-            )
-
-            detail_stock_count, detail_in_stock = (
-                self._extract_detail_stock(detail)
-            )
-
-            self._detail_specs = parse_hmt_store_specs(detail)
-            verified = store_detail_quantity(detail)
-            if detail_in_stock:
-                detail_stock_count = verified if verified and verified > 0 else None
+            sku = self._clean_string(product.get("sku")) or product_id
+            detail = self._fetch_product_detail(sku)
+            detail_in_stock, detail_stock_count, scoped, _ = item_detail(detail, sku)
+            self._detail_specs = parse_hmt_store_specs(scoped)
             self._stock_count_source = "detail" if detail_stock_count is not None and detail_in_stock else None
 
             logger.debug(
@@ -555,10 +544,7 @@ class HMTStoreScraper(BaseScraper):
         """
         Fetch one product from the SmartBiz catalogue API.
         """
-        url = self.DETAIL_API_URL.format(
-            shop_id=self.shop_id,
-            product_id=product_id,
-        )
+        url = item_url(self.shop_id, product_id)
 
         response = self.get(
             url,
@@ -577,135 +563,6 @@ class HMTStoreScraper(BaseScraper):
             )
 
         return payload
-
-    @classmethod
-    def _extract_detail_stock(
-        cls,
-        payload: dict[str, Any],
-    ) -> tuple[int | None, bool]:
-        """
-        Extract stock from the SmartBiz product-detail response.
-
-        For the observed API response:
-
-            variantsInfo[0].attributes.oos
-            variantsInfo[0].attributes.quantity
-            variantsInfo[0].attributes.buyingOptions.singlePurchase.availability
-
-        Availability precedence:
-
-            positive quantity
-                -> in stock
-
-            otherwise:
-                inStock=True
-                -> in stock
-
-            otherwise:
-                -> out of stock
-
-        SmartBiz has been observed returning contradictory metadata where
-        oos=True while inStock=True, so an explicit positive inStock signal
-        is allowed to override the stale oos flag.
-
-        We only report a numeric stock count when the API provides a
-        usable quantity.
-        """
-        variants = payload.get("variantsInfo")
-
-        if not isinstance(variants, list) or not variants:
-            return 0, False
-
-        total_stock = 0
-        have_numeric_quantity = False
-
-        any_buyable = False
-        any_in_stock = False
-
-        for variant in variants:
-            if not isinstance(variant, dict):
-                continue
-
-            attributes = variant.get("attributes")
-
-            if not isinstance(attributes, dict):
-                continue
-
-            if attributes.get("deactivated") is True:
-                continue
-
-            quantity = cls._number_or_none(
-                attributes.get("quantity")
-            )
-
-            buying_options = (
-                attributes.get("buyingOptions")
-                or {}
-            )
-
-            single_purchase = (
-                buying_options.get("singlePurchase")
-                or {}
-            )
-
-            availability = (
-                single_purchase.get("availability")
-                or {}
-            )
-
-            variant_in_stock = (
-                availability.get("inStock")
-            )
-
-            variant_buyable = (
-                availability.get("isBuyable")
-            )
-
-            # SmartBiz can expose contradictory metadata. In particular,
-            # an observed live product state had oos=True while inStock=True.
-            # Treat the explicit availability signal as stronger when it
-            # positively says the variant is in stock.
-            if (
-                attributes.get("oos") is True
-                and variant_in_stock is not True
-            ):
-                continue
-
-            if quantity is not None:
-                try:
-                    numeric_quantity = float(quantity)
-
-                    if numeric_quantity > 0:
-                        total_stock += int(
-                            numeric_quantity
-                        )
-
-                        have_numeric_quantity = True
-
-                except (TypeError, ValueError):
-                    pass
-
-            if variant_in_stock is True:
-                any_in_stock = True
-
-            if variant_buyable is True:
-                any_buyable = True
-
-        # A numeric positive quantity is the strongest signal.
-        if have_numeric_quantity and total_stock > 0:
-            return total_stock, True
-
-        # The storefront's explicit availability flag is the next strongest
-        # signal. This intentionally handles the observed state where
-        # inStock=True but isBuyable=False.
-        if any_in_stock:
-            return None, True
-
-        # isBuyable without inStock is not enough to claim inventory.
-        if any_buyable:
-            return None, False
-
-        return 0, False
 
     # ------------------------------------------------------------------
     # Helpers

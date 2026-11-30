@@ -13,7 +13,7 @@ from database import Database
 from models import Watch, TrackingRule
 from notifier import TelegramNotifier
 from priority_scheduler import PriorityScheduler
-from scrapers.hmt_details import HMTAlertDetails, parse_hmt_html, parse_hmt_store_specs, store_detail_quantity, detail_url
+from scrapers.hmt_details import HMTAlertDetails, parse_hmt_html, parse_hmt_store_specs, detail_url
 from scrapers.hmt_official import OfficialHMTScraper
 from scrapers.hmt_store import HMTStoreScraper
 from tracker import Tracker, SourceRunResult
@@ -94,12 +94,6 @@ def test_store_bulk_twelve_is_not_exact_but_other_quantities_preserved():
     assert w.in_stock and w.stock_count==7
 
 
-@pytest.mark.parametrize('quantities,expected', [([3,4],7),([12],12),([3,None],None),([2.5],None),([3,0],3)])
-def test_store_detail_requires_complete_variant_quantities(quantities,expected):
-    data={'variantsInfo':[{'attributes':{'quantity':q}} for q in quantities]}
-    assert store_detail_quantity(data)==expected
-
-
 def test_enrichment_snapshot_shared_by_both_notifiers(tmp_path):
     settings=WhatsAppConfig(enabled=True,api_key='fake',channel_id='123@newsletter')
     db=Database(tmp_path/'test.db',whatsapp_target=settings.target)
@@ -145,7 +139,7 @@ def test_detail_fetch_budget_and_no_cached_stock():
 def test_detail_urls_are_allowlisted():
     w=watch(); w.product_url='https://www.hmtwatches.in.evil.invalid/product-123-test'
     with pytest.raises(ValueError): detail_url(w,48236)
-    w=watch('hmt.store'); assert detail_url(w,48236)=='https://api.smartbiz.in/stores/48236/v2/catalog/123'
+    w=watch('hmt.store'); assert detail_url(w,48236)=='https://api.smartbiz.in/stores/48236/v1/catalog/items/123'
 
 
 def test_dwc_without_image_still_telegram_only(tmp_path):

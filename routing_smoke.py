@@ -9,7 +9,8 @@ from notifier import TelegramNotifier
 from whatsapp_notifier import WhatsAppNotifier
 from source_profiles import PROFILES
 from scheduler import read_interval
-from scrapers.hmt_details import parse_hmt_html, store_detail_quantity
+from scrapers.hmt_details import parse_hmt_html
+from scrapers.smartbiz_item import item_detail
 
 
 def main():
@@ -44,7 +45,10 @@ def main():
         db.set_setting('dwc_interval_seconds','300')
         assert read_interval(db,'hmt.store',30)==30 and read_interval(db,'dwc',900)==300
         assert parse_hmt_html('<li>Case width (3H-9H)</li><p>33.3 mm</p><li>Lug width</li><p>18 mm</p><input prodqty="12">')=={'case_width_mm':33.3,'lug_width_mm':18.0}
-        assert store_detail_quantity({'variantsInfo':[{'attributes':{'quantity':3}},{'attributes':{'quantity':4}}]})==7
+        commando = {"sku": "C", "variantAttributes": {"buyingOptions": {"singlePurchase": {
+            "availability": {"inStock": False, "isBuyable": False, "isLimitedStock": False}
+        }}}}
+        assert item_detail({"variantsDetails": [commando]}, "C")[:2] == (False, None)
         w=Watch.create(id='hmt.in:CHECK',source='hmt.in',name='OFFLINE TEST',product_url='https://example.invalid/watch',in_stock=True,stock_count=12,case_width_mm=33.3,lug_width_mm=18)
         tg=TelegramNotifier(db,bot_token='fake',chat_id='fake')
         text=tg._format_watch(w,alert_type='new')
