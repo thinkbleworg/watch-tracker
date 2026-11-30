@@ -97,6 +97,8 @@ class TelegramNotifier:
             if row is None:
                 return 0
             alert = dict(row)
+            if not self._eligible(int(alert['id'])):
+                return 0
             try:
                 self._send_stored(alert)
                 self.db.mark_alert_sent(int(alert["id"]))
@@ -110,6 +112,14 @@ class TelegramNotifier:
                                        (time.time() + delay, alert["id"]))
                 logger.warning("Telegram delivery failed for alert %s; retry deferred", alert["id"])
                 return 0
+
+    def _eligible(self, alert_id: int) -> bool:
+        # Refresh under the send lock: a settings change or another retry may
+        # have invalidated an earlier selection. Once network I/O starts it cannot be recalled.
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT source,status FROM alerts WHERE id=?", (alert_id,)).fetchone()
+            return bool(row and row['status'] in ('pending','failed') and
+                        self.db._notification_routes(conn).get(row['source'], {}).get('telegram'))
 
     def _send_stored(self, alert: dict[str, Any]) -> dict[str, Any]:
         # Never turn an old availability event into a message about current stock.
@@ -148,6 +158,8 @@ class TelegramNotifier:
         alert_id = int(alert["id"])
 
         with self._lock:
+            if not self._eligible(alert_id):
+                return {"skipped": True}
             try:
                 result = self._send_watch_message(
                     candidate.watch,
@@ -233,8 +245,10 @@ class TelegramNotifier:
 
         with self._lock:
             for alert in alerts:
-                attempted += 1
                 alert_id = int(alert["id"])
+                if not self._eligible(alert_id):
+                    continue
+                attempted += 1
 
                 try:
                     self._send_stored(alert)
@@ -317,6 +331,8 @@ class TelegramNotifier:
             current = self.db.get_watch(watch.id)
             image_url = current.image_url if current else None
         if not image_url:
+            if watch.source == "dwc":
+                return self._send_message(message + "\n\n" + html.escape(watch.product_url))
             raise RuntimeError("Watch image missing; photo alert retained for retry")
         key = "telegram_photo_" + hashlib.sha256((self.bot_token + str(image_url)).encode()).hexdigest()
         cached = self.db.get_setting(key, "")
@@ -457,14 +473,28 @@ class TelegramNotifier:
             detected = "Not supplied"
         stock = "🕜 Coming Soon" if watch.availability == "coming_soon" else ("In stock" if watch.in_stock else "Out of stock")
         count = watch.stock_count if watch.stock_count is not None else "Not supplied"
+        if watch.source in ("hmt.in", "hmt.store") and count == 12 and getattr(watch, "stock_count_source", None) not in ("detail", "explicit_label"):
+            count = "Not verified"
+        dimensions = []
+        if watch.source in ("hmt.in", "hmt.store"):
+            def mm(value):
+                return f"{value:g} mm" if isinstance(value, (int,float)) and 5 <= value <= 100 else "Not supplied"
+            case = mm(getattr(watch, "case_width_mm", None))
+            lug = mm(getattr(watch, "lug_width_mm", None))
+            strap = mm(getattr(watch, "strap_width_mm", None))
+            if lug == "Not supplied" and strap != "Not supplied":
+                lug = f"Not supplied (strap width: {strap})"
+            dimensions = ["📏 Case width: " + case, "📏 Lug width: " + lug]
+
         price = f"RS. {watch.price:g}" if watch.price is not None else "Not supplied"
-        site = {"hmt.in": "hmtwatches.in", "hmt.store": "hmtwatches.store"}.get(watch.source, watch.source)
+        site = {"hmt.in": "hmtwatches.in", "hmt.store": "hmtwatches.store", "dwc": "delhiwatchcompany.com"}.get(watch.source, watch.source)
         esc = lambda value: html.escape(str(value))
         return "\n".join([
             "Status: <b>" + headings.get(alert_type, "⌚ WATCH UPDATE") + "</b>", "",
             "Model: ⌚ <b>" + esc(name) + "</b>", "━━━━━━━━━━━━━",
             "💰 Price: " + esc(price), "📦 Stock: " + stock,
             "⌚ Series: " + esc(str(series)[:80]), "📊 Total stock: " + esc(count),
+            *dimensions,
             "🕐 Detected: " + esc(detected), "🌐 Website: " + esc(site),
         ])
 
@@ -484,7 +514,7 @@ class TelegramNotifier:
         )
 
         lines = [
-            "⌚ <b>HMT Watch Alert</b>",
+            "⌚ <b>DWC Watch Alert</b>" if alert.get("source") == "dwc" else "⌚ <b>HMT Watch Alert</b>",
             "",
             f"<b>{name}</b>",
             f"Source: {source}",
@@ -499,6 +529,8 @@ class TelegramNotifier:
         if alert.get("created_at"):
             lines.append("Detected: " + html.escape(str(alert["created_at"])))
         stock_count = alert.get("stock_count")
+        if alert.get("source") in ("hmt.in", "hmt.store") and str(stock_count) == "12":
+            stock_count = None  # Old events lack quantity provenance.
 
         if event_type == "coming_soon":
             stock_text = "Coming soon"
@@ -568,6 +600,7 @@ class TelegramNotifier:
         labels = {
             "hmt.in": "HMT Watches",
             "hmt.store": "HMT Watches Store",
+            "dwc": "Delhi Watch Company",
         }
 
         return labels.get(source, source)

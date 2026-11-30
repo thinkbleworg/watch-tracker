@@ -22,6 +22,8 @@ class PriorityTracker(Tracker):
 
     def _run_source(self, source, **kwargs):
         from tracker import SourceRunResult
+        if source == 'dwc':
+            return super()._run_source(source, **kwargs)
         if self.mode == 'priority' and not any(r.source in (None, source) for r in kwargs['rules']):
             return SourceRunResult(source=source, success=True)
         result = super()._run_source(source, **kwargs)
@@ -30,6 +32,8 @@ class PriorityTracker(Tracker):
         return result
 
     def _scrape_source(self, source, on_watch=None):
+        if source == 'dwc':
+            return super()._scrape_source(source, on_watch=on_watch)
         # Bulk endpoints amortize request cost across all tracked watches.
         # Discovery retains every product; priority commits only tracked products.
         rules = self.db.get_tracking_rules(enabled_only=True)
@@ -46,7 +50,7 @@ class PriorityTracker(Tracker):
         return watches
 
     def _process_watch(self, watch, **kwargs):
-        if self.mode == 'priority' and not any(replace(r, minimum_stock=0).matches(watch) for r in kwargs['rules']):
+        if watch.source != 'dwc' and self.mode == 'priority' and not any(replace(r, minimum_stock=0).matches(watch) for r in kwargs['rules']):
             return
         return super()._process_watch(watch, **kwargs)
 
@@ -57,8 +61,10 @@ class PriorityScheduler:
         for source in tracker.config.sources:
             if source.enabled:
                 engine = PriorityTracker(database, tracker_config=replace(tracker.config, sources=(source,)))
+                engine.alert_enricher = tracker.alert_enricher
                 self.workers[source.name] = TrackerScheduler(engine,
-                    interval_seconds=interval_seconds, database=database, alert_callback=alert_callback)
+                    interval_seconds=(tracker.config.dwc_interval_seconds if source.name == "dwc" else (interval_seconds if interval_seconds is not None else tracker.config.scrape_interval_seconds)),
+                    source_name=source.name, database=database, alert_callback=alert_callback)
 
     def start(self, *, run_immediately=False):
         for worker in self.workers.values():
@@ -96,7 +102,7 @@ class PriorityScheduler:
         runs = [w.last_result for w in self.workers.values() if w.last_result]
         times = [w.last_run_at for w in self.workers.values() if w.last_run_at]
         return {'running': self.running, 'execution_running': any(w.execution_running for w in self.workers.values()),
-                'interval_seconds': min((s['interval_seconds'] for s in states.values()), default=60),
+                'interval_seconds': min((s['interval_seconds'] for name,s in states.items() if name != 'dwc'), default=30),
                 'night_mode': any(s['night_mode'] for s in states.values()),
                 'last_run_at': max(times, default=None),
                 'last_error': '; '.join(s['last_error'] for s in states.values() if s['last_error']) or None,

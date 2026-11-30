@@ -8,6 +8,7 @@ from typing import Any
 
 from models import Watch
 from scrapers.base import BaseScraper
+from scrapers.hmt_details import parse_hmt_store_specs, store_detail_quantity
 
 
 logger = logging.getLogger(__name__)
@@ -278,10 +279,17 @@ class HMTStoreScraper(BaseScraper):
             selling_price = mrp
 
         self._stock_uncertain = False
+        self._stock_count_source = None
+        self._detail_specs = {}
         in_stock, stock = self._stock(
             product,
             product_id=product_id,
         )
+
+        if in_stock and stock == 12 and self._stock_count_source != "detail":
+            # Repeated 12 has not been verified as actual inventory.
+            stock = None
+        specs = {**parse_hmt_store_specs(product), **self._detail_specs}
 
         image_url = self._clean_string(
             product.get("productImageUrl")
@@ -299,6 +307,8 @@ class HMTStoreScraper(BaseScraper):
             in_stock=in_stock,
             availability="unknown" if self._stock_uncertain else None,
             stock_count=stock,
+            stock_count_source=self._stock_count_source if stock is not None else None,
+            **specs,
             sku=sku,
             price=selling_price,
             mrp=mrp,
@@ -408,6 +418,7 @@ class HMTStoreScraper(BaseScraper):
         )
 
         if not self._needs_detail_check(product):
+            self._stock_count_source = "bulk_currentStock" if stock_count is not None and in_stock else None
             return in_stock, stock_count
 
         if not product_id:
@@ -426,6 +437,12 @@ class HMTStoreScraper(BaseScraper):
             detail_stock_count, detail_in_stock = (
                 self._extract_detail_stock(detail)
             )
+
+            self._detail_specs = parse_hmt_store_specs(detail)
+            verified = store_detail_quantity(detail)
+            if detail_in_stock:
+                detail_stock_count = verified if verified and verified > 0 else None
+            self._stock_count_source = "detail" if detail_stock_count is not None and detail_in_stock else None
 
             logger.debug(
                 "HMT store detail stock: id=%s in_stock=%s "

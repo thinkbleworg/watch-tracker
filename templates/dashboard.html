@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}
-    Dashboard — HMT Watch Tracker
+    Dashboard — Watch Tracker
 {% endblock %}
 
 {% block nav_dashboard %}
@@ -212,7 +212,7 @@
             <div>
                 <h2>Sources</h2>
                 <p>
-                    HMT stores being monitored.
+                    Watch stores being monitored.
                 </p>
             </div>
         </div>
@@ -436,6 +436,9 @@ async function loadStatus() {
             "dashboard-last-run",
             formatDate(lastRun)
         );
+        const intervals = data.scheduler?.sources || {};
+        const hmt = intervals["hmt.in"] || intervals["hmt.store"];
+        setText("run-interval", `${hmt ? `HMT: ${hmt.interval_seconds}s` : "HMT: —"}${intervals.dwc ? ` / DWC: ${intervals.dwc.interval_seconds / 60}m` : ""}`);
 
         setText(
             "last-run",
@@ -678,7 +681,7 @@ function renderWatch(watch) {
                           `
                         : `
                             <div class="watch-image-placeholder">
-                                HMT
+                                ${watch.source === "dwc" ? "DWC" : "HMT"}
                             </div>
                           `
                 }

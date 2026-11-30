@@ -14,13 +14,16 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from auth import AuthStore, auth_path, install_auth
-from config import config
+from config import config, get_source
 from database import Database
+from source_profiles import PROFILES, DWC_EVENTS, supports_rules
 from models import TrackingRule
 from notifier import TelegramNotifier
 from whatsapp_notifier import WhatsAppNotifier
 from whatsapp_health import WhatsAppHealth
 from priority_scheduler import PriorityScheduler
+from scheduler import read_interval
+from scrapers.hmt_details import HMTAlertDetails
 from tracker import Tracker
 
 
@@ -46,6 +49,8 @@ tracker = Tracker(
     db,
     tracker_config=config,
 )
+
+tracker.alert_enricher = HMTAlertDetails(config.store_shop_id)
 
 telegram = TelegramNotifier(
     db,
@@ -80,7 +85,7 @@ async def lifespan(app: FastAPI):
     """
     Start and stop the background tracker scheduler with FastAPI.
     """
-    logger.info("Starting HMT Watch Tracker")
+    logger.info("Starting Watch Tracker")
 
     telegram.start()
     whatsapp.start()
@@ -92,7 +97,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        logger.info("Stopping HMT Watch Tracker")
+        logger.info("Stopping Watch Tracker")
         whatsapp_health.stop()
         scheduler.stop()
         whatsapp.stop()
@@ -100,8 +105,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="HMT Watch Tracker",
-    description="HMT Watches stock monitoring and Telegram / WhatsApp alert system",
+    title="Watch Tracker",
+    description="Multi-brand watch stock monitoring and Telegram / WhatsApp alert system",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -211,8 +216,10 @@ def _parse_tracking_rule(
             source = None
 
     if source is not None:
+        if not supports_rules(source):
+            raise HTTPException(status_code=422, detail="Tracking rules are HMT-only.")
         try:
-            config.get_source(source)
+            get_source(source)
         except KeyError as exc:
             raise HTTPException(
                 status_code=422,
@@ -267,6 +274,9 @@ def _parse_tracking_rule(
         payload.get("product_ids"),
         field_name="product_ids",
     )
+
+    if any(value.startswith("dwc:") for value in product_ids):
+        raise HTTPException(status_code=422, detail="DWC variants cannot be used in HMT tracking rules.")
 
     final_id = (
         rule_id
@@ -403,19 +413,11 @@ def api_status() -> dict[str, Any]:
         "last_run_at",
     )
 
-    next_run = None
-
-    if last_run_at is not None:
-        next_run_timestamp = (
-            float(last_run_at)
-            + float(
-                scheduler_status["interval_seconds"]
-            )
-        )
-
-        next_run = _utc_iso_from_timestamp(
-            next_run_timestamp,
-        )
+    # Independent workers have different intervals; expose the nearest estimate.
+    due = [float(state['last_run_at']) + float(state['interval_seconds'])
+           for state in scheduler_status.get('sources', {}).values()
+           if state.get('running') and state.get('last_run_at') is not None]
+    next_run = _utc_iso_from_timestamp(min(due)) if due else None
 
     running = bool(
         scheduler_status.get("running")
@@ -506,6 +508,7 @@ def api_runs(
 @app.get("/api/watches")
 def api_watches(
     source: str | None = None,
+    brand: str | None = None,
     in_stock: bool | None = None,
     availability: str | None = None,
     search: str | None = None,
@@ -539,6 +542,11 @@ def api_watches(
         limit=100000,
         offset=0,
     )
+
+    if brand:
+        if brand not in {p['brand'] for p in PROFILES.values()}:
+            raise HTTPException(status_code=422, detail="Unknown brand")
+        all_watches = [w for w in all_watches if PROFILES.get(w.source, {}).get('brand') == brand]
 
     if search:
         query = search.strip().lower()
@@ -576,7 +584,7 @@ def api_watches(
         "limit": limit,
         "offset": offset,
         "watches": [
-            watch.to_dict()
+            {**watch.to_dict(), "brand": PROFILES.get(watch.source, {}).get("brand")}
             for watch in watches
         ],
     }
@@ -986,11 +994,9 @@ def api_enable_source(
     """
     Enable a source in the database.
     """
-    source = config.get_source(
-        source_name,
-    )
-
-    if source is None:
+    try:
+        source = get_source(source_name)
+    except KeyError:
         raise HTTPException(
             status_code=404,
             detail="Unknown source",
@@ -1016,11 +1022,9 @@ def api_disable_source(
     """
     Disable a source in the database.
     """
-    source = config.get_source(
-        source_name,
-    )
-
-    if source is None:
+    try:
+        source = get_source(source_name)
+    except KeyError:
         raise HTTPException(
             status_code=404,
             detail="Unknown source",
@@ -1066,7 +1070,8 @@ def _setting_time(key: str, default: str) -> str:
 def api_config() -> dict[str, Any]:
     """Return safe, non-secret application configuration."""
     return {
-        "scheduler_interval_seconds": scheduler.status()["interval_seconds"],
+        "scheduler_interval_seconds": read_interval(db, "hmt.in", config.scrape_interval_seconds),
+        "dwc_interval_seconds": read_interval(db, "dwc", config.dwc_interval_seconds),
         "scheduler_startup_run": config.run_on_startup,
         "http_timeout": config.request_timeout_seconds,
         "http_retries": config.request_retries,
@@ -1077,6 +1082,9 @@ def api_config() -> dict[str, Any]:
             "timezone": db.get_setting("app_timezone", config.timezone),
             "active": scheduler.status().get("night_mode", False),
         },
+        "notification_routes": db.notification_routes(),
+        "source_profiles": PROFILES,
+        "dwc_alerts": {e: _setting_bool(f"dwc_alert_{e}", config.dwc_alert_on_first_seen if e == "new" else True) for e in DWC_EVENTS},
         "alerts": {
             "seed_silently": config.seed_catalogue_silently,
             "new_products_only": _setting_bool("alert_new_products", config.alert_new_products_only),
@@ -1110,15 +1118,34 @@ def api_config() -> dict[str, Any]:
     }
 
 
+@app.put("/api/settings/notification-routes")
+def update_notification_routes(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return db.save_notification_routes(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.put("/api/settings/dwc-alerts")
+def update_dwc_alerts(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    if set(payload) != set(DWC_EVENTS) or any(type(v) is not bool for v in payload.values()):
+        raise HTTPException(status_code=422, detail="Provide all three DWC alert booleans.")
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO app_settings(key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                         [(f"dwc_alert_{k}", str(v).lower(), datetime.now(timezone.utc).isoformat()) for k,v in payload.items()])
+    return payload
+
+
 @app.put("/api/settings/runtime")
 def update_runtime_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """Persist scheduler interval and night-rest settings."""
-    try:
-        interval = int(payload.get("interval_minutes"))
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="interval_minutes must be an integer.") from exc
-    if not 1 <= interval <= 1440:
-        raise HTTPException(status_code=400, detail="interval_minutes must be between 1 and 1440.")
+    def seconds(value, field, minimum):
+        if type(value) is not int or not minimum <= value <= 86400:
+            raise HTTPException(status_code=400, detail=f"{field} must be a whole number between {minimum} and 86400 seconds.")
+        return value
+
+    interval = seconds(payload.get("hmt_interval_seconds"), "hmt_interval_seconds", 30)
+    dwc_interval = seconds(payload.get("dwc_interval_seconds"), "dwc_interval_seconds", 300)
 
     enabled = payload.get("night_mode_enabled")
     if not isinstance(enabled, bool):
@@ -1138,14 +1165,16 @@ def update_runtime_settings(payload: dict[str, Any] = Body(...)) -> dict[str, An
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid timezone.") from exc
 
-    db.set_setting("scrape_interval_minutes", str(interval))
-    db.set_setting("night_mode_enabled", str(enabled).lower())
-    db.set_setting("night_mode_start", start)
-    db.set_setting("night_mode_end", end)
-    db.set_setting("app_timezone", timezone_name)
+    values = {"hmt_interval_seconds": str(interval), "dwc_interval_seconds": str(dwc_interval),
+              "night_mode_enabled": str(enabled).lower(), "night_mode_start": start,
+              "night_mode_end": end, "app_timezone": timezone_name}
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO app_settings(key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                         [(k,v,datetime.now(timezone.utc).isoformat()) for k,v in values.items()])
 
     return {
-        "interval_minutes": interval,
+        "hmt_interval_seconds": interval,
+        "dwc_interval_seconds": dwc_interval,
         "night_mode_enabled": enabled,
         "night_mode_start": start,
         "night_mode_end": end,

@@ -11,6 +11,7 @@ from config import TrackerConfig, config, enabled_sources, get_source
 from database import Database
 from scrapers.hmt_official import OfficialHMTScraper
 from scrapers.hmt_store import HMTStoreScraper
+from scrapers.dwc import DWCScraper
 from models import AlertState, TrackingRule, Watch
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,7 @@ class Tracker:
         self.config = tracker_config
 
         self._run_lock = threading.Lock()
+        self.alert_enricher = None
 
     # ------------------------------------------------------------------
     # Run recovery
@@ -415,9 +417,7 @@ class Tracker:
     ) -> list[Watch]:
         """Construct the appropriate scraper and execute it."""
 
-        source_config = get_source(
-            source
-        )
+        source_config = next(s for s in self.config.sources if s.name == source)
 
         if source == "hmt.in":
             scraper = OfficialHMTScraper(
@@ -436,6 +436,10 @@ class Tracker:
                 timeout=self.config.request_timeout_seconds,
                 retries=self.config.request_retries,
             )
+
+        elif source == "dwc":
+            scraper = DWCScraper(base_url=source_config.base_url, mode=self.config.dwc_fetch_mode,
+                                 timeout=self.config.request_timeout_seconds, retries=self.config.request_retries)
 
         else:
             raise ValueError(
@@ -503,20 +507,28 @@ class Tracker:
             1,
             10080,
         )
-        state = self.db.get_alert_state(watch.id)
-
-        if state is None or not state.last_alerted_at:
+        route = self.db.notification_routes().get(watch.source, {})
+        if not route.get("telegram"):
+            if not route.get("whatsapp") or not self.db.whatsapp_target:
+                return False
+            with self.db.connection() as conn:
+                target = self.db.whatsapp_target
+                if conn.execute("SELECT 1 FROM alerts WHERE watch_id=? AND whatsapp_session=? AND whatsapp_channel_id=? AND whatsapp_status IN ('pending','retrying','sending','uncertain') LIMIT 1", (watch.id, *target)).fetchone():
+                    return False
+                row = conn.execute("SELECT MAX(whatsapp_sent_at) FROM alerts WHERE watch_id=? AND whatsapp_session=? AND whatsapp_channel_id=? AND whatsapp_status='sent'", (watch.id, *target)).fetchone()
+                last = row[0]
+        else:
+            state = self.db.get_alert_state(watch.id)
+            last = state.last_alerted_at if state else None
+        if not last:
             return False
-
         try:
-            last_alerted = datetime.fromisoformat(
-                str(state.last_alerted_at).replace("Z", "+00:00")
-            )
+            last_alerted = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
         except (TypeError, ValueError):
             logger.warning(
                 "Could not parse last_alerted_at for watch %s: %r",
                 watch.id,
-                state.last_alerted_at,
+                last,
             )
             return False
 
@@ -567,7 +579,7 @@ class Tracker:
             rule for rule in rules if rule.matches(watch)
         ]
 
-        if not matching_rules:
+        if not matching_rules and watch.source != "dwc":
             return
 
         alert_type: str | None = None
@@ -576,7 +588,18 @@ class Tracker:
         if unknown_observation:
             return
 
-        if watch.availability == "coming_soon" and previous_availability != "coming_soon":
+        if watch.source == "dwc":
+            # DWC is an all-variants availability subscription, independent of HMT rules.
+            if (is_new or previous_availability == "unknown") and watch.in_stock:
+                alert_type = "new"
+                should_alert = self._setting_bool("dwc_alert_new", self.config.dwc_alert_on_first_seen)
+            elif previous_availability == "out_of_stock" and watch.in_stock:
+                alert_type = "back_in_stock"
+                should_alert = self._setting_bool("dwc_alert_back_in_stock", True)
+            elif previous_availability == "available" and watch.availability == "out_of_stock":
+                alert_type = "out_of_stock"
+                should_alert = self._setting_bool("dwc_alert_out_of_stock", True)
+        elif watch.availability == "coming_soon" and previous_availability != "coming_soon":
             should_alert = self._alert_enabled("coming_soon", True)
             alert_type = "new" if is_new else "coming_soon"
         elif is_new:
@@ -623,13 +646,14 @@ class Tracker:
                 alert_type = "price_changed"
 
         # Repeat alerts only apply while the watch remains in stock.
-        if not should_alert and watch.in_stock and self._repeat_alert_due(watch):
+        if watch.source != "dwc" and not should_alert and watch.in_stock and self._repeat_alert_due(watch):
             should_alert = True
             alert_type = "repeat"
 
         if not should_alert or alert_type is None:
             return
 
+        self._enrich_alert(watch)
         alert_id = self.db.create_alert(
             watch=watch,
             alert_type=alert_type,
@@ -666,6 +690,13 @@ class Tracker:
     # Tracking-rule activation
     # ------------------------------------------------------------------
 
+    def _enrich_alert(self, watch):
+        if self.alert_enricher is not None and watch.source in ("hmt.in", "hmt.store"):
+            try:
+                self.alert_enricher(watch)
+            except Exception:
+                logger.exception("Optional HMT alert enrichment failed; preserving stock event")
+
     def activate_tracking_rule(
         self,
         rule: TrackingRule,
@@ -696,9 +727,10 @@ class Tracker:
         created = 0
 
         for watch in watches:
-            if not rule.matches(watch):
+            if watch.source == "dwc" or not rule.matches(watch):
                 continue
 
+            self._enrich_alert(watch)
             alert_id = self.db.create_alert(
                 watch=watch,
                 alert_type="tracked",

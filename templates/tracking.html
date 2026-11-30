@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}
-    Tracking — HMT Watch Tracker
+    HMT Tracking — Watch Tracker
 {% endblock %}
 
 {% block nav_tracking %}
@@ -12,7 +12,7 @@
 <div>
     <h1>Tracking</h1>
     <p>
-        Choose which HMT watches should generate availability alerts.
+        HMT only: choose watches for tracking rules. DWC monitors all variants automatically.
     </p>
 </div>
 {% endblock %}
@@ -90,7 +90,7 @@
                     class="form-select"
                 >
                     <option value="">
-                        Both sources
+                        Both HMT sources
                     </option>
 
                     <option value="hmt.in">
@@ -373,7 +373,7 @@ function escapeValue(value) {
 
 function sourceLabel(source) {
     if (!source) {
-        return "Both sources";
+        return "Both HMT sources";
     }
 
     if (source === "hmt.in") {

@@ -55,6 +55,10 @@ class Watch:
     last_stock_check: str
 
     availability: str | None = None
+    case_width_mm: float | None = None
+    lug_width_mm: float | None = None
+    strap_width_mm: float | None = None
+    stock_count_source: str | None = None
 
     def __post_init__(self) -> None:
         if self.availability is None:
@@ -91,6 +95,10 @@ class Watch:
         category: str | None = None,
         collection: str | None = None,
         gender: str | None = None,
+        case_width_mm: float | None = None,
+        lug_width_mm: float | None = None,
+        strap_width_mm: float | None = None,
+        stock_count_source: str | None = None,
     ) -> "Watch":
         """
         Create a new Watch with lifecycle timestamps initialized.
@@ -116,6 +124,8 @@ class Watch:
             first_seen=now,
             last_seen=now,
             last_stock_check=now,
+            case_width_mm=case_width_mm, lug_width_mm=lug_width_mm, strap_width_mm=strap_width_mm,
+            stock_count_source=stock_count_source,
         )
 
     def update_from(self, latest: "Watch") -> None:
@@ -157,6 +167,10 @@ class Watch:
         self.availability = latest.availability
         self.in_stock = latest.in_stock
         self.stock_count = latest.stock_count
+        self.stock_count_source = latest.stock_count_source
+        self.case_width_mm = latest.case_width_mm or self.case_width_mm
+        self.lug_width_mm = latest.lug_width_mm or self.lug_width_mm
+        self.strap_width_mm = latest.strap_width_mm or self.strap_width_mm
 
         self.last_seen = utc_now()
         self.last_stock_check = self.last_seen
@@ -215,7 +229,8 @@ class TrackingRule:
         Determine whether this rule applies to a watch.
         """
 
-        if not self.enabled:
+        from source_profiles import supports_rules
+        if not self.enabled or not supports_rules(watch.source):
             return False
 
         if self.source and self.source != watch.source:

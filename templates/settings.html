@@ -76,7 +76,7 @@
     <div class="panel-header">
         <div>
             <h2>Sources</h2>
-            <p>Enable or disable individual HMT websites.</p>
+            <p>Enable or disable watch sources. DWC automatically tracks all listed variants.</p>
         </div>
     </div>
 
@@ -93,9 +93,9 @@
 
     <div class="panel-header">
         <div>
-            <h2>Alert behaviour</h2>
+            <h2>HMT-only alert behaviour</h2>
             <p>
-                These values are controlled by the application configuration.
+                These settings apply only to HMT sources and tracking rules.
             </p>
         </div>
     </div>
@@ -109,6 +109,14 @@
 </section>
 
 
+<section class="panel">
+    <div class="panel-header"><div><h2>Notification routing by source</h2><p>Choose HMT delivery channels independently; DWC is Telegram-only. Turning off a channel skips queued unsent alerts for that source; no historical replay. An in-flight send cannot be recalled.</p></div></div>
+    <div id="routing-settings">Loading routing...</div>
+</section>
+<section class="panel">
+    <div class="panel-header"><div><h2>DWC alert behaviour</h2><p>All variants are tracked automatically. No HMT tracking rules, coming soon, price change or repeat alerts.</p></div></div>
+    <div id="dwc-settings">Loading DWC settings...</div>
+</section>
 <section class="info-panel">
 
     <div class="info-panel-icon">
@@ -134,6 +142,32 @@
 
 <script>
 
+const routeSources = ["hmt.in", "hmt.store", "dwc"];
+const routeLabels = {"hmt.in":"HMT Watches (.in)","hmt.store":"HMT Watches (.store)","dwc":"Delhi Watch Company"};
+const dwcEvents = {new:"New available variant (including first scan)",back_in_stock:"Back in stock",out_of_stock:"Out of stock"};
+function renderSourceRouting(data) {
+    const routes = data.notification_routes;
+    if (!routes || !data.dwc_alerts) return;
+    document.getElementById("routing-settings").innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Source</th><th>Telegram</th><th>WhatsApp</th></tr></thead><tbody>${routeSources.map(s=>`<tr><td>${routeLabels[s]}</td>${["telegram","whatsapp"].map(c=>`<td><input type="checkbox" aria-label="${routeLabels[s]} ${c}" id="route-${s}-${c}" ${routes[s][c] ? "checked" : ""} ${s === "dwc" && c === "whatsapp" ? 'disabled title="DWC is Telegram-only"' : ""}></td>`).join("")}</tr>`).join("")}</tbody></table></div><button class="button button-primary" onclick="saveRouting()">Save routing</button>`;
+    document.getElementById("dwc-settings").innerHTML = Object.entries(dwcEvents).map(([key,label])=>`<label style="display:block;margin:10px 0"><input type="checkbox" id="dwc-event-${key}" ${data.dwc_alerts[key] ? "checked" : ""}> ${label}</label>`).join("") + '<button class="button button-primary" onclick="saveDwcEvents()">Save DWC behaviour</button>';
+}
+async function saveRouting() {
+    const routes = Object.fromEntries(routeSources.map(s=>[s,Object.fromEntries(["telegram","whatsapp"].map(c=>[c,document.getElementById(`route-${s}-${c}`).checked]))]));
+    if (!confirm("Save routing? Disabling a channel skips its queued unsent alerts; enabling does not replay old alerts.")) return;
+    routes.dwc.whatsapp = false;
+    await saveSourceSettings("notification-routes",routes);
+}
+async function saveDwcEvents() {
+    await saveSourceSettings("dwc-alerts",Object.fromEntries(Object.keys(dwcEvents).map(k=>[k,document.getElementById(`dwc-event-${k}`).checked])));
+}
+async function saveSourceSettings(path,payload) {
+    try {
+        const r = await fetch(`/api/settings/${path}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+        if (!r.ok) throw new Error(`Save failed (${r.status})`);
+        showNotification("Settings saved.","success");
+        await loadTrackerConfig();
+    } catch(e) { showNotification(e.message,"error"); }
+}
 async function loadSettings() {
 
     await Promise.all([
@@ -168,14 +202,19 @@ async function loadTrackerConfig() {
 
         const data =
             await response.json();
+        renderSourceRouting(data);
 
 
         tracker.innerHTML = `
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;">
                 <label style="display:flex;flex-direction:column;gap:6px;">
-                    <span style="font-size:13px;font-weight:600;">Run interval (minutes)</span>
-                    <input id="run-interval-minutes" class="input" type="number" min="1" max="1440" step="1"
-                        value="${Math.max(1, Math.round(Number(data.scheduler_interval_seconds || 300) / 60))}">
+                    <span style="font-size:13px;font-weight:600;">HMT run interval (seconds)</span>
+                    <input id="run-interval-seconds" class="input" type="number" min="30" max="86400" step="1"
+                        value="${Number(data.scheduler_interval_seconds || 30)}">
+                </label>
+                <label style="display:flex;flex-direction:column;gap:6px;">
+                    <span style="font-size:13px;font-weight:600;">DWC run interval (minutes, minimum 5)</span>
+                    <input id="dwc-interval-minutes" class="input" type="number" min="5" max="1440" step="1" value="${Number(data.dwc_interval_seconds || 900) / 60}">
                 </label>
                 <label style="display:flex;align-items:center;gap:9px;font-weight:600;">
                     <input id="night-mode-enabled" type="checkbox" ${data.night_mode && data.night_mode.enabled ? "checked" : ""}>
@@ -199,7 +238,7 @@ async function loadTrackerConfig() {
             </div>
             <div style="margin-top:10px;color:var(--text-muted,#6b7280);font-size:12px;">
                 ${data.night_mode && data.night_mode.active ? "Night-time rest is currently active." : "Scheduled scraping is active outside the configured rest period."}
-                Manual Run Now remains available during rest mode.
+                Manual Run Now remains available during rest mode. Intervals are target start times; slow scrapes and server cooldowns can delay checks. HMT full discovery retains its existing 15-minute cadence.
             </div>
         `;
 
@@ -517,14 +556,15 @@ async function toggleSource(
 
 
 async function saveRuntimeSettings() {
-    const interval = Number(document.getElementById("run-interval-minutes").value);
+    const interval = Number(document.getElementById("run-interval-seconds").value);
+    const dwcInterval = Number(document.getElementById("dwc-interval-minutes").value) * 60;
     const enabled = document.getElementById("night-mode-enabled").checked;
     const start = document.getElementById("night-mode-start").value;
     const end = document.getElementById("night-mode-end").value;
     const timezone = document.getElementById("app-timezone").value.trim();
 
-    if (!Number.isInteger(interval) || interval < 1 || interval > 1440) {
-        showNotification("Run interval must be a whole number between 1 and 1440 minutes.", "error");
+    if (!Number.isInteger(interval) || interval < 30 || interval > 86400 || !Number.isInteger(dwcInterval) || dwcInterval < 300 || dwcInterval > 86400) {
+        showNotification("HMT: 30–86400 seconds; DWC: 5–1440 minutes.", "error");
         return;
     }
 
@@ -533,7 +573,8 @@ async function saveRuntimeSettings() {
             method: "PUT",
             headers: {"Accept": "application/json", "Content-Type": "application/json"},
             body: JSON.stringify({
-                interval_minutes: interval,
+                hmt_interval_seconds: interval,
+                dwc_interval_seconds: dwcInterval,
                 night_mode_enabled: enabled,
                 night_mode_start: start,
                 night_mode_end: end,

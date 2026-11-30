@@ -89,6 +89,10 @@ class WhatsAppNotifier:
         # Reserve the item before doing network I/O, in one SQLite transaction.
         with self.db.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # Also enforce routing at claim time, including any old queued records.
+            for source, route in self.db._notification_routes(conn).items():
+                if not route['whatsapp']:
+                    conn.execute("UPDATE alerts SET whatsapp_status='skipped',whatsapp_error='Disabled by source routing' WHERE source=? AND whatsapp_status IN ('pending','retrying','failed')", (source,))
             cutoff = datetime.fromtimestamp(time.time() - self.settings.max_age_seconds, timezone.utc).isoformat()
             conn.execute("""UPDATE alerts SET whatsapp_status='expired',
                 whatsapp_error='Alert too old to publish automatically'
@@ -135,6 +139,9 @@ class WhatsAppNotifier:
         finally:
             self._next_send = time.monotonic() + self.settings.min_interval_seconds
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if state in ('retrying','failed') and not self.db._notification_routes(conn).get(alert['source'], {}).get('whatsapp'):
+                state, error = 'skipped', 'Disabled by source routing'
             conn.execute("""UPDATE alerts SET whatsapp_status=?, whatsapp_error=?, whatsapp_next_attempt_at=?,
                 whatsapp_message_id=?, whatsapp_sent_at=? WHERE id=? AND whatsapp_status='sending'""",
                 (state, error, next_attempt, message_id, utc_now() if state == 'sent' else None, alert['id']))
@@ -217,6 +224,10 @@ class WhatsAppNotifier:
         if not self.settings.configured:
             raise ValueError('WhatsApp configuration is invalid')
         with self.db.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT source FROM alerts WHERE id=?", (alert_id,)).fetchone()
+            if not row or not self.db._notification_routes(conn).get(row[0], {}).get('whatsapp'):
+                return False
             result = conn.execute("""UPDATE alerts SET whatsapp_status='pending', whatsapp_attempts=0,
                 whatsapp_next_attempt_at=0, whatsapp_error=NULL
                 WHERE id=? AND whatsapp_session=? AND whatsapp_channel_id=?

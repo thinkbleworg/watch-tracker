@@ -111,7 +111,8 @@ class TrackerConfig:
     # Scheduler
     # ------------------------------------------------------------------
 
-    scrape_interval_seconds: int = 60
+    scrape_interval_seconds: int = 30
+    dwc_interval_seconds: int = 900
     run_on_startup: bool = True
 
     # Scheduled scraping rest period.
@@ -183,6 +184,9 @@ class TrackerConfig:
     # Store API
     # ------------------------------------------------------------------
 
+    dwc_fetch_mode: str = "bulk"
+    dwc_alert_on_first_seen: bool = True
+
     store_shop_id: int = 48236
     store_page_size: int = 100
 
@@ -245,6 +249,9 @@ def load_config() -> TrackerConfig:
         ),
     )
 
+    if _env_bool("DWC_ENABLED", False):
+        sources += (SourceConfig(name="dwc", enabled=True, base_url="https://delhiwatchcompany.com", timeout_seconds=30),)
+
     return TrackerConfig(
         database_path=os.getenv(
             "DATABASE_PATH",
@@ -252,9 +259,11 @@ def load_config() -> TrackerConfig:
         ),
 
         scrape_interval_seconds=_env_int(
-            "SCRAPE_INTERVAL_SECONDS",
-            300,
+            "HMT_INTERVAL_SECONDS",
+            30,
         ),
+
+        dwc_interval_seconds=max(300, min(86400, _env_int("DWC_INTERVAL_SECONDS", 900))),
 
         run_on_startup=_env_bool(
             "RUN_ON_STARTUP",
@@ -292,6 +301,8 @@ def load_config() -> TrackerConfig:
         ),
 
         sources=sources,
+        dwc_fetch_mode=os.getenv("DWC_FETCH_MODE", "bulk").strip().lower(),
+        dwc_alert_on_first_seen=_env_bool("DWC_ALERT_ON_FIRST_SEEN", True),
 
         telegram=telegram,
         whatsapp=WhatsAppConfig(

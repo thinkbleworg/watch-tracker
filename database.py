@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from source_profiles import PROFILES, CHANNELS, DWC_EVENTS, routing
 from models import AlertState, TrackingRule, Watch, utc_now
 
 
@@ -764,6 +765,38 @@ class Database:
     # Alert history
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _notification_routes(conn):
+        row = conn.execute("SELECT value FROM app_settings WHERE key='notification_routes'").fetchone()
+        try:
+            return routing(json.loads(row[0]) if row else {})
+        except (TypeError, ValueError):
+            return routing(None)
+
+    def notification_routes(self):
+        with self.connection() as conn:
+            return self._notification_routes(conn)
+
+    def save_notification_routes(self, routes):
+        # One transaction: future events and queued items observe the same policy.
+        if not isinstance(routes, dict) or set(routes) != set(PROFILES) or any(
+            not isinstance(row, dict) or set(row) != set(CHANNELS) or
+            any(type(value) is not bool for value in row.values()) for row in routes.values()
+        ):
+            raise ValueError("Provide every source and both channel booleans.")
+        routes = routing(routes)  # DWC WhatsApp is always off, including forged API calls.
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""INSERT INTO app_settings (key,value,updated_at) VALUES ('notification_routes',?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                (json.dumps(routes), utc_now()))
+            for source, route in routes.items():
+                if not route['telegram']:
+                    conn.execute("UPDATE alerts SET status='skipped',error='Disabled by source routing' WHERE source=? AND status IN ('pending','failed')", (source,))
+                if not route['whatsapp']:
+                    conn.execute("UPDATE alerts SET whatsapp_status='skipped',whatsapp_error='Disabled by source routing' WHERE source=? AND whatsapp_status IN ('pending','retrying','failed')", (source,))
+        return routes
+
     def create_alert(
         self,
         *,
@@ -780,6 +813,11 @@ class Database:
         """
 
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            route = self._notification_routes(db).get(watch.source, dict.fromkeys(CHANNELS, False))
+            supported = watch.source != 'dwc' or alert_type in DWC_EVENTS
+            telegram_allowed = route['telegram'] and supported
+            whatsapp_target = self.whatsapp_target if route['whatsapp'] and supported else None
             cursor = db.execute(
                 """
                 INSERT INTO alerts (
@@ -805,13 +843,13 @@ class Database:
                     watch.stock_count,
                     watch.price,
                     watch.product_url,
-                    status,
-                    telegram_chat_id,
+                    status if telegram_allowed else "skipped",
+                    telegram_chat_id if telegram_allowed else None,
                     error,
                     utc_now(),
                     json.dumps(watch.to_dict()),
-                    "pending" if self.whatsapp_target else "skipped",
-                    *(self.whatsapp_target or (None, None)),
+                    "pending" if whatsapp_target else "skipped",
+                    *(whatsapp_target or (None, None)),
                 ),
             )
 
@@ -857,7 +895,7 @@ class Database:
                 SET
                     status = 'failed',
                     error = ?
-                WHERE id = ?
+                WHERE id = ? AND status != 'skipped'
                 """,
                 (
                     error,

@@ -15,6 +15,19 @@ from tracker import Tracker, TrackerRunResult
 logger = logging.getLogger(__name__)
 
 
+def read_interval(database, source_name, default):
+    """Seconds only; old minute values are intentionally not re-used."""
+    dwc = source_name == "dwc"
+    key = "dwc_interval_seconds" if dwc else "hmt_interval_seconds"
+    floor = 300 if dwc else 30
+    try:
+        value = int(database.get_setting(key, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(floor, min(86400, value))
+
+
+
 class TrackerScheduler:
     """
     Runs the HMT tracker repeatedly at a fixed interval.
@@ -33,10 +46,12 @@ class TrackerScheduler:
         *,
         interval_seconds: int | None = None,
         database=None,
+        source_name: str | None = None,
         alert_callback: Callable[[Any], Any] | None = None,
     ) -> None:
         self.tracker = tracker
         self.database = database
+        self.source_name = source_name
 
         self.interval_seconds = (
             interval_seconds
@@ -192,15 +207,7 @@ class TrackerScheduler:
         default = max(1, int(self.interval_seconds))
         if self.database is None:
             return default
-
-        value = self.database.get_setting(
-            "scrape_interval_minutes",
-            str(max(1, round(default / 60))),
-        )
-        try:
-            return max(60, min(86400, int(value) * 60))
-        except (TypeError, ValueError):
-            return default
+        return read_interval(self.database, self.source_name, default)
 
     def _is_night_mode(self) -> bool:
         if self.database is None:
@@ -261,21 +268,33 @@ class TrackerScheduler:
         exception must not kill the 60-second scheduler permanently.
         """
         try:
-            next_due = time.monotonic() if run_immediately else time.monotonic() + self._get_interval_seconds()
+            interval = self._get_interval_seconds()
+            anchor = time.monotonic()
+            next_due = anchor if run_immediately else anchor + interval
+            refresh_due = anchor + 5
             while not self._stop_event.is_set():
                 now = time.monotonic()
+                if self.database is not None and now >= refresh_due:
+                    latest_interval = self._get_interval_seconds()
+                    if latest_interval != interval:
+                        interval = latest_interval
+                        next_due = anchor + interval
+                    refresh_due = now + 5
                 if now < next_due:
                     self._stop_event.wait(min(1.0, next_due - now))
                     continue
                 interval = self._get_interval_seconds()
+                anchor = next_due
                 if not self._is_night_mode():
                     self._run_safely("scheduled")
-                next_due += interval
+                next_due = anchor + interval
                 now = time.monotonic()
                 if next_due <= now:
                     missed = int((now - next_due) // interval) + 1
                     logger.warning("Tracker exceeded cadence; skipping %s missed ticks", missed)
                     next_due += missed * interval
+                    anchor = next_due - interval
+                refresh_due = now + 5
 
         except Exception:
             # This should only be reached for an unexpected scheduler

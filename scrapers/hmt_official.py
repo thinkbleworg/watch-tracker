@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 
 from config import SourceConfig
 from models import Watch, utc_now
+from scrapers.hmt_details import parse_hmt_html
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +283,12 @@ class OfficialHMTScraper:
         )
 
         in_stock, stock_count = self._parse_stock(card)
+        # prodQty is a purchase-control attribute, not verified inventory.
+        # Only explicit stock labels count as a quantity.
+        specs = parse_hmt_html(str(card)) if in_stock and ("stock" in card.get_text(" ", strip=True).lower() or "width" in card.get_text(" ", strip=True).lower()) else {}
+        explicit_count = specs.pop("stock_count", None)
+        if in_stock and explicit_count is not None and explicit_count > 0:
+            stock_count = explicit_count
 
         return Watch.create(
             id=f"{self.SOURCE}:{product_id}",
@@ -296,6 +303,8 @@ class OfficialHMTScraper:
             in_stock=in_stock,
             availability=self._availability(card, in_stock),
             stock_count=None if self._availability(card, in_stock) == "coming_soon" else stock_count,
+            stock_count_source="explicit_label" if in_stock and stock_count is not None else None,
+            **specs,
             category=None,
             collection=None,
             gender=None,
@@ -344,7 +353,7 @@ class OfficialHMTScraper:
             )
 
             if quantity is not None:
-                return quantity > 0, quantity
+                return quantity > 0, (0 if quantity <= 0 else None)
 
             return True, None
 
@@ -358,7 +367,7 @@ class OfficialHMTScraper:
             )
 
             if quantity is not None:
-                return quantity > 0, quantity
+                return quantity > 0, (0 if quantity <= 0 else None)
 
             return True, None
 

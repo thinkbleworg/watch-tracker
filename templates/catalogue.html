@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Catalogue · HMT Tracker{% endblock %}
+{% block title %}Catalogue · Watch Tracker{% endblock %}
 
 {% block nav_catalogue %}active{% endblock %}
 
@@ -8,7 +8,7 @@
 <div>
     <h1>Catalogue</h1>
     <p>
-        Browse HMT watches discovered across both stores.
+        Browse watches discovered across supported brands.
     </p>
 </div>
 {% endblock %}
@@ -60,6 +60,10 @@
 
 
         <div class="form-group">
+            <label for="catalogue-brand">Brand</label>
+            <select id="catalogue-brand" class="form-select"><option value="">All brands</option><option value="HMT">HMT</option><option value="DWC">Delhi Watch Company</option></select>
+        </div>
+        <div class="form-group">
             <label for="catalogue-source">
                 Source
             </label>
@@ -75,6 +79,7 @@
                 <option value="hmt.store">
                     HMT Watches Store
                 </option>
+                <option value="dwc">Delhi Watch Company</option>
             </select>
         </div>
 
@@ -176,6 +181,7 @@
 const catalogueState = {
     search: "",
     source: "",
+    brand: "",
     stock: "",
     limit: 24,
     offset: 0,
@@ -266,6 +272,7 @@ function bindCatalogueEvents() {
     );
 
 
+    document.getElementById("catalogue-brand").addEventListener("change", applyFilters);
     sourceSelect.addEventListener(
         "change",
         applyFilters
@@ -305,8 +312,8 @@ function applyFilters() {
     catalogueState.search =
         searchInput.value.trim();
 
-    catalogueState.source =
-        sourceSelect.value;
+    catalogueState.source = sourceSelect.value;
+    catalogueState.brand = document.getElementById("catalogue-brand").value;
 
     catalogueState.stock =
         stockSelect.value;
@@ -337,6 +344,8 @@ function resetFilters() {
 
     catalogueState.search = "";
     catalogueState.source = "";
+    catalogueState.brand = "";
+    document.getElementById("catalogue-brand").value = "";
     catalogueState.stock = "";
     catalogueState.offset = 0;
 
@@ -361,6 +370,7 @@ function saveFilters() {
     }
 
 
+    if (catalogueState.brand) params.set("brand", catalogueState.brand);
     if (catalogueState.source) {
         params.set(
             "source",
@@ -411,8 +421,9 @@ function restoreFilters() {
     catalogueState.search =
         params.get("search") || "";
 
-    catalogueState.source =
-        params.get("source") || "";
+    catalogueState.source = params.get("source") || "";
+    catalogueState.brand = params.get("brand") || "";
+    document.getElementById("catalogue-brand").value = catalogueState.brand;
 
     catalogueState.stock =
         params.get("stock") || "";
@@ -472,7 +483,8 @@ async function loadCatalogue() {
             new URLSearchParams();
 
 
-        if (catalogueState.source) {
+        if (catalogueState.brand) params.set("brand", catalogueState.brand);
+    if (catalogueState.source) {
 
             params.set(
                 "source",
@@ -706,7 +718,7 @@ function renderWatchCard(
             ? "HMT Watches"
             : watch.source === "hmt.store"
                 ? "HMT Watches Store"
-                : watch.source || "Unknown source";
+                : watch.source === "dwc" ? "Delhi Watch Company" : watch.source || "Unknown source";
 
 
     const url =
@@ -732,7 +744,7 @@ function renderWatchCard(
                           `
                         : `
                             <div class="watch-image-placeholder">
-                                HMT
+                                ${watch.source === "dwc" ? "DWC" : "HMT"}
                             </div>
                           `
                 }

@@ -248,6 +248,7 @@
                 <option value="pending">Pending</option>
                 <option value="sent">Sent</option>
                 <option value="failed">Failed</option>
+                <option value="skipped">Skipped / not routed</option>
             </select>
         </div>
 
@@ -531,7 +532,8 @@
 
         const labels = {
             "hmt.in": "HMT Watches",
-            "hmt.store": "HMT Watches Store"
+            "hmt.store": "HMT Watches Store",
+            "dwc": "Delhi Watch Company"
         };
 
         return labels[source] || source || "Unknown source";
